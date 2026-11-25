@@ -211,6 +211,68 @@ func TestListPrincipalsCoalescesAWSLifecycle(t *testing.T) {
 	}
 }
 
+// TestManagedPolicyCoalescesAWSManaged 回归：aws_managed 计算列对
+// policy_arn 为 NULL 的行求值为 NULL（NULL LIKE ... = NULL，三值逻辑），
+// 真实 pgx 扫进 bool 直接 500——2026-11-25 基线发布前的详情预填踩中
+// （日志：get managed policy: sql: Scan error on column index 4, name
+// "aws_managed"）。列表查询有 policy_type='managed' 过滤所以页面正常，
+// 详情端点没有类型过滤，NULL arn 的行一进来就炸；与 aws_lifecycle 是
+// 同一类坑，修复同样在 SQL 文本层（COALESCE 包裹），fake driver 模拟
+// 不了 Postgres 三值逻辑，这里断言生成的查询确实带 COALESCE。
+func TestManagedPolicyCoalescesAWSManaged(t *testing.T) {
+	fake := &inventoryFakeDB{}
+	fake.add("COUNT(*) FROM iam_policy", []string{"count"},
+		[][]driver.Value{{int64(1)}})
+	fake.add("ORDER BY (pol.account_id IS NULL)", []string{
+		"id", "policy_name", "policy_arn", "policy_type", "managed_by", "aws_managed",
+	}, [][]driver.Value{{
+		int64(7), "sample-policy", nil, "managed", "customer", false,
+	}})
+	fake.add("policy_document", []string{
+		"id", "policy_name", "policy_arn", "policy_type", "aws_managed", "policy_document",
+	}, [][]driver.Value{{
+		int64(7), "sample-policy", nil, "managed", false, nil,
+	}})
+	fake.add("COUNT(DISTINCT ipp.principal_id)", []string{"principals", "groups"},
+		[][]driver.Value{{int64(0), int64(0)}})
+
+	database := sql.OpenDB(fake)
+	defer database.Close()
+	service, err := NewIAMInventoryService(database)
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+
+	if _, _, err := service.ListManagedPolicies(
+		context.Background(), ManagedPolicyFilter{Limit: 50},
+	); err != nil {
+		t.Fatalf("ListManagedPolicies: %v", err)
+	}
+	if _, err := service.GetManagedPolicy(context.Background(), 7); err != nil {
+		t.Fatalf("GetManagedPolicy: %v", err)
+	}
+
+	listQuery, detailQuery := "", ""
+	for _, query := range fake.queries {
+		if strings.Contains(query, "ORDER BY (pol.account_id IS NULL)") {
+			listQuery = query
+		}
+		if strings.Contains(query, "policy_document") {
+			detailQuery = query
+		}
+	}
+	if listQuery == "" || detailQuery == "" {
+		t.Fatalf("queries not captured: list=%.200s detail=%.200s", listQuery, detailQuery)
+	}
+	for name, query := range map[string]string{"list": listQuery, "detail": detailQuery} {
+		if !strings.Contains(query, "COALESCE(") ||
+			!strings.Contains(query, "AS aws_managed") {
+			t.Fatalf("%s query must wrap aws_managed in COALESCE to keep NULL\n"+
+				"(three-valued logic) from breaking the bool scan, got: %.200s", name, query)
+		}
+	}
+}
+
 // ---- A3：资产详情三查询的列/Scan 对应回归 ----
 //
 // managed_by 漏扫曾让详情接口 500 一次；GetRoleAttributes 已有同类锁

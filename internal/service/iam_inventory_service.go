@@ -472,7 +472,7 @@ func (service *IAMInventoryService) ListManagedPolicies(
 	}
 
 	query := `SELECT pol.id, pol.policy_name, pol.policy_arn, pol.policy_type, pol.managed_by,
-			` + fmt.Sprintf(AWSManagedPolicySQL, "pol") + ` AS aws_managed
+			COALESCE(` + fmt.Sprintf(AWSManagedPolicySQL, "pol") + `, FALSE) AS aws_managed
 		FROM iam_policy pol` +
 		// 账号自管策略排前面：AWS 托管目录有上千条，按名称混排会把本账号的
 		// 策略挤出 limit=100 的默认列表；带 q 搜索时仍按名称匹配。
@@ -512,8 +512,11 @@ func (service *IAMInventoryService) GetManagedPolicy(
 	// aws_managed is computed the same way as in the list query: the detail
 	// drawer hides the edit action for AWS-managed policies, so leaving this
 	// at its zero value would offer an edit that can never be applied.
+	// COALESCE 与列表查询同理：policy_arn 为 NULL 的行（如内联策略被误传进
+	// 托管详情）会让 LIKE 求值为 NULL，pgx 扫进 bool 直接 500——2026-11-25
+	// 基线发布前的详情预填踩中，与 aws_lifecycle 是同一类三值逻辑坑。
 	err := service.db.QueryRowContext(ctx, `SELECT pol.id, pol.policy_name,
-			pol.policy_arn, pol.policy_type, `+fmt.Sprintf(AWSManagedPolicySQL, "pol")+` AS aws_managed,
+			pol.policy_arn, pol.policy_type, COALESCE(`+fmt.Sprintf(AWSManagedPolicySQL, "pol")+`, FALSE) AS aws_managed,
 			pol.policy_document
 		FROM iam_policy pol WHERE pol.id = $1`, policyID,
 	).Scan(&detail.ID, &detail.PolicyName, &detail.PolicyARN,

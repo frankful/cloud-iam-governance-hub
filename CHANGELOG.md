@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 semantic versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- The managed-policy list and detail views wrap the computed `aws_managed`
+  column in `COALESCE(..., FALSE)`: for a row whose `policy_arn` is NULL the
+  expression evaluates to NULL (SQL three-valued logic) and scanning it into
+  a bool failed with a 500. The list filters on `policy_type='managed'` so
+  the page never showed the problem; the detail endpoint has no type filter
+  and the frontend prefill swallowed the error, so it only surfaced in the
+  server log. Same class of bug as `aws_lifecycle`; a regression test pins
+  the COALESCE wrap in both queries.
+
 ## [0.1.0] — 2026-11-16
 
 First tagged release. It consolidates the 0.1.x development snapshots that
