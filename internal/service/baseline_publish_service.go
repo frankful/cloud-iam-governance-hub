@@ -263,10 +263,22 @@ func (service *BaselinePublishService) Create(
 		// （纳管逻辑修复后重发同一快照，增量 PR 只带新文件）；CLOSED 同 FAILED
 		// 可重试。行是 (账号, run) 唯一键，重发原地覆盖当前 PR 记录——但旧 PR
 		// 先归档进 superseded，审计链不丢。
+		//
+		// 上一轮的发布结果必须一并清空（2026-12-01）：否则重发在开新 PR 之前
+		// 失败（如归属门禁拦截）时，FAILED 行仍挂着上一轮的 PR 号与链接，看起来
+		// 像「失败记录覆盖了上一轮正常发布的 MR」。清空是安全的：审计已在
+		// superseded；成功路径会重新写入全部字段。
+		// files 例外：它是归属证据（baselineOwnedFiles 的唯一来源），清了会让
+		// 重发的门禁误判「基线自己的文件 not owned by baseline」，必须保留。
 		if _, err := service.db.ExecContext(ctx, `
 			UPDATE iam_baseline_publication
 			SET status = $2, error = '', requested_by = $3, keep_branch = $4,
 			    superseded = superseded || $5::jsonb,
+			    pull_request_url = '', remote_request_number = '',
+			    repo_directory = '', file_count = 0, content_sha256 = NULL,
+			    counts = '{}'::jsonb, issues = '[]'::jsonb,
+			    published_at = NULL, applied_at = NULL,
+			    applied_commit_sha = '', applied_ci_url = '',
 			    updated_at = NOW()
 			WHERE id = $1`,
 			existing.ID, BaselinePublicationStatusPublishing,
@@ -286,6 +298,18 @@ func (service *BaselinePublishService) Create(
 		existing.Error = ""
 		existing.RequestedBy = strings.TrimSpace(requestedBy)
 		existing.KeepBranch = service.keepBranch
+		// 返回值与库内状态保持一致：上一轮的发布结果不再外泄给前端。
+		existing.PullRequestURL = ""
+		existing.RemoteRequestNumber = ""
+		existing.RepoDirectory = ""
+		existing.FileCount = 0
+		existing.ContentSHA256 = ""
+		existing.Counts = nil
+		existing.Issues = nil
+		existing.PublishedAt = nil
+		existing.AppliedAt = nil
+		existing.AppliedCommitSHA = ""
+		existing.AppliedCIURL = ""
 		return existing, false, nil
 	}
 
@@ -384,7 +408,7 @@ func (service *BaselinePublishService) Run(ctx context.Context, publicationID in
 	//   与 main 内容相同                 -> 跳过（无变化，不重复提交）
 	//   内容不同但在既往发布的文件清单里 -> 允许更新（基线拥有的文件）
 	//   内容不同且不在清单               -> 拒绝（保护工单/手工文件归属）
-	owned, err := service.baselineOwnedFiles(runCtx, accountDBID, publicationID)
+	owned, err := service.baselineOwnedFiles(runCtx, accountDBID)
 	if err != nil {
 		return service.finishFailed(runCtx, publicationID, err)
 	}
@@ -568,7 +592,7 @@ func (service *BaselinePublishService) RunBatch(
 			failed++
 			continue
 		}
-		owned, ownedErr := service.baselineOwnedFiles(runCtx, item.accountDBID, id)
+		owned, ownedErr := service.baselineOwnedFiles(runCtx, item.accountDBID)
 		if ownedErr != nil {
 			_ = service.finishFailed(runCtx, id, ownedErr)
 			failed++
@@ -938,7 +962,7 @@ func (service *BaselinePublishService) Preview(
 		return preview, errors.New(
 			"terraform path is not configured; cannot compute repository file names")
 	}
-	owned, err := service.baselineOwnedFiles(ctx, preview.AccountDBID, 0)
+	owned, err := service.baselineOwnedFiles(ctx, preview.AccountDBID)
 	if err != nil {
 		return preview, err
 	}
@@ -1066,19 +1090,24 @@ func gitBlobSHA(content string) string {
 	return hex.EncodeToString(hash.Sum(nil))
 }
 
-// baselineOwnedFiles 汇总本账号既往发布记录（PUBLISHED：PR 仍开放；MERGED：
-// 已合并进 main，文件同样由基线拥有）的文件清单。清单里的文件是基线拥有的：
-// 内容变化时允许基线更新它们；不在清单里的同名文件视为工单/手工归属，拒绝
-// 覆盖。CLOSED（PR 被拒未合并）不算——那些文件从未落进 main。
+// baselineOwnedFiles 汇总本账号全部基线归属证据。files 清单只在发布成功
+// （Run 完成路径与 finishUnchanged）时写入，且重发不再清空，因此
+// 「files 非空」即「这些文件曾由基线发布、归基线管」：内容变化时允许基线
+// 更新；不在任何清单里的同名文件视为工单/手工归属，拒绝覆盖。
+//
+// 不按状态过滤、不排除当前行（2026-12-01，user-pecica-policy-demo2 事故）：
+// 重发时 Create 已把当前行重置为 PUBLISHING，旧写法 `status IN (PUBLISHED,
+// MERGED) AND id <> 当前` 会把上一轮基线自己发布的清单双重滤掉——基线发过
+// 且已合并进 main 的文件反而被判 not owned by baseline，同 run 重发永远
+// 失败。CLOSED 行的清单同样保留：其文件虽未落 main，纳管语义仍成立。
 func (service *BaselinePublishService) baselineOwnedFiles(
 	ctx context.Context,
 	accountDBID int64,
-	excludePublicationID int64,
 ) (map[string]struct{}, error) {
 	rows, err := service.db.QueryContext(ctx, `
 		SELECT files FROM iam_baseline_publication
-		WHERE account_id = $1 AND status IN ($2, $3) AND id <> $4 AND files IS NOT NULL`,
-		accountDBID, BaselinePublicationStatusPublished, BaselinePublicationStatusMerged, excludePublicationID)
+		WHERE account_id = $1 AND files IS NOT NULL`,
+		accountDBID)
 	if err != nil {
 		return nil, fmt.Errorf("load baseline ownership manifests: %w", err)
 	}

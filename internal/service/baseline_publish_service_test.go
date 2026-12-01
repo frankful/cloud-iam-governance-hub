@@ -339,6 +339,8 @@ func TestBaselinePublishCreateIdempotent(t *testing.T) {
 
 // TestBaselinePublishCreateRepublishArchivesSuperseded MERGED 行重发时，
 // 旧 PR 记录先归档进 superseded，再原地重置为 PUBLISHING（审计不丢）。
+// 上一轮的发布结果字段必须一并清空（2026-12-01）：否则重发在开新 PR 之前
+// 失败时，FAILED 行仍挂着上一轮的 PR 号，看起来像「失败覆盖了正常发布」。
 func TestBaselinePublishCreateRepublishArchivesSuperseded(t *testing.T) {
 	fake := newPublishTestDB()
 	fake.queries = append(fake.queries, inventoryFakeResponse{
@@ -359,10 +361,12 @@ func TestBaselinePublishCreateRepublishArchivesSuperseded(t *testing.T) {
 	}
 
 	var archived string
+	var resetQuery string
 	found := false
 	for _, exec := range fake.records {
 		if strings.Contains(exec.query, "superseded = superseded || $5") {
 			archived = fmt.Sprint(exec.args[4])
+			resetQuery = exec.query
 			found = true
 		}
 	}
@@ -372,6 +376,30 @@ func TestBaselinePublishCreateRepublishArchivesSuperseded(t *testing.T) {
 	if !strings.Contains(archived, `"remote_request_number":"1"`) ||
 		!strings.Contains(archived, `"status":"MERGED"`) {
 		t.Fatalf("superseded archive = %s, want the old MERGED PR record", archived)
+	}
+	// 上一轮发布结果必须在同一条 UPDATE 里清空，别让失败行挂着旧 PR。
+	// files 例外：归属证据必须保留（baselineOwnedFiles 的唯一来源），清了会让
+	// 重发的门禁误判基线自己的文件 not owned by baseline。
+	for _, clause := range []string{
+		"pull_request_url = ''", "remote_request_number = ''",
+		"file_count = 0", "content_sha256 = NULL",
+		"published_at = NULL", "applied_at = NULL",
+	} {
+		if !strings.Contains(resetQuery, clause) {
+			t.Fatalf("republish UPDATE missing %q; query = %s", clause, resetQuery)
+		}
+	}
+	if strings.Contains(resetQuery, "files = NULL") {
+		t.Fatalf("republish UPDATE must keep the ownership manifest (files); query = %s", resetQuery)
+	}
+	// 返回值同样不带上一轮的发布结果（前端直接渲染这条记录）。
+	if publication.PullRequestURL != "" || publication.RemoteRequestNumber != "" {
+		t.Fatalf("republish returned stale PR info: url=%q number=%q",
+			publication.PullRequestURL, publication.RemoteRequestNumber)
+	}
+	if publication.FileCount != 0 || publication.ContentSHA256 != "" ||
+		publication.PublishedAt != nil || publication.AppliedAt != nil {
+		t.Fatalf("republish returned stale publish result: %#v", publication)
 	}
 }
 
@@ -579,6 +607,54 @@ func TestBaselinePublishRunUpdatesBaselineOwnedFiles(t *testing.T) {
 	req := publisher.last()
 	if len(req.Files) != 2 {
 		t.Fatalf("owned file must be republished, got %#v", req.Files)
+	}
+}
+
+// TestBaselineOwnershipCoversRepublishingSelf 重发场景（2026-12-01，
+// user-pecica-policy-demo2 事故）：归属门禁的清单查询不得排除当前行、
+// 不得按状态过滤——重发时当前行已被 Create 重置为 PUBLISHING，旧写法
+// `status IN (PUBLISHED, MERGED) AND id <> 当前` 会把上一轮基线自己发布
+// 的清单双重滤掉，导致基线发过且已合并进 main 的文件被误判 not owned。
+func TestBaselineOwnershipCoversRepublishingSelf(t *testing.T) {
+	report := baselineTestReport()
+	exists := true
+	report.Files[0].ExistsInRepo = &exists
+	report.Files[0].RepoBlobSHA = "stale-blob-sha" // 与 main 不同：需更新
+
+	fake := &publishFakeDB{}
+	fake.addOnce("RETURNING account_id, aws_account_id, sync_run_id, branch",
+		[]string{"account_id", "aws_account_id", "sync_run_id", "branch"},
+		[][]driver.Value{{int64(7), "111122223333", int64(41), "baseline/111122223333/41"}})
+	// 归属清单来自上一轮发布（当前行自己）——旧 SQL 会把这条记录滤掉。
+	fake.queries = append(fake.queries, manifestResponse(
+		`[{"file":"role-demo.tf","sha256":"abc"}]`))
+	publisher := &publishFakePublisher{}
+
+	database := sql.OpenDB(fake)
+	defer database.Close()
+	service := NewBaselinePublishService(database, &publishFakeBuilder{report: report}, publisher, false, nil)
+
+	if err := service.Run(context.Background(), 9); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	var ownershipQuery string
+	for _, stmt := range fake.statements {
+		if strings.Contains(stmt.query, "SELECT files FROM iam_baseline_publication") {
+			ownershipQuery = stmt.query
+		}
+	}
+	if ownershipQuery == "" {
+		t.Fatalf("ownership manifest query not executed")
+	}
+	if strings.Contains(ownershipQuery, "id <>") {
+		t.Fatalf("ownership query must not exclude the republishing row: %s", ownershipQuery)
+	}
+	if strings.Contains(ownershipQuery, "status IN") {
+		t.Fatalf("ownership query must not filter by status: %s", ownershipQuery)
+	}
+	if len(publisher.request) != 1 || len(publisher.last().Files) != 2 {
+		t.Fatalf("baseline-owned file must be republished on re-run, got %#v", publisher.request)
 	}
 }
 
