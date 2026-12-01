@@ -945,6 +945,7 @@ func (service *TicketService) SubmitTicket(
 	ticketNo, actorID string,
 	roles []string,
 ) (model.IAMTicket, error) {
+	ticketNo = normalizeTicketNo(ticketNo)
 	ticket, err := service.GetTicket(ctx, ticketNo)
 	if err != nil {
 		return model.IAMTicket{}, err
@@ -4468,10 +4469,27 @@ func (service *TicketService) PreviewValidation(
 
 // normalizeTicketNo 统一工单号的大小写与空白。工单号由平台生成，永远是
 // "IAM-" + 16 位大写十六进制，ticket_no 按值精确匹配（uniqueIndex）。
-// 外部调用方可能带小写或空白：GitLab merge commit 的首行是
-// `Merge branch '.../iam-xxx'`，分支名里就是小写；2026-11-13 的 apply-result
-// 回调因此查不到工单而 404，工单没有被自动关闭。大小写不是工单的身份，
-// 在所有对外入口收口，避免同一条工单因写法不同而不可达。
+//
+// 大小写不是工单的身份：外部调用方可能带小写或空白（GitLab merge commit 的
+// 首行是 `Merge branch '.../iam-xxx'`，分支名里就是小写），按值匹配就会
+// 「工单明明存在却查不到」。这类 404 的 body 是 53 字节的
+// {"code":"NOT_FOUND","message":"IAM ticket not found"}，和路由层的 404
+// 完全不同（路由层是 42/55 字节，见 main.go:687-701）——2026-11-13 那次
+// apply-result 404 是路由层的 42 字节，跟工单号大小写无关。
+//
+// 归一化分两层，缺一不可：
+//  1. 服务层对外入口（GetTicket / Decide / CloseTicket / SubmitTicket /
+//     RetryPublication / RecordCIApplyResult ...）：让「工单不存在」尽早、
+//     用正确的错误信息失败，日志里也是规范写法。
+//  2. 仓储层所有 `ticket_no = $n` 的条件（SQLTicketRepository /
+//     SQLGitStatusRepository / GitStatusQueryService）：这才是兜底。
+//     只靠第 1 层，就得靠「每个新入口记得加一行」——2026-11-13 的改动就
+//     漏了 RetryPublication 和 SubmitTicket 的下游调用，前者归一化了局部
+//     变量、后面又用回原始参数，结果 GetTicket 成功、SetStatus 查不到。
+//     仓储层统一归一化后，这种「漏一个入口」不会再产生不一致。
+//
+// 注意不要改成 SQL 侧的 `UPPER(ticket_no) = UPPER($1)`：那会让 uniqueIndex
+// 失效、退化成全表扫。归一化必须在 Go 侧做完再进 SQL。
 func normalizeTicketNo(ticketNo string) string {
 	return strings.ToUpper(strings.TrimSpace(ticketNo))
 }
@@ -4825,6 +4843,7 @@ func (service *TicketService) guardAbandon(ctx context.Context, ticketNo string)
 // error interrupted the post-approval delivery.
 // Only PUBLISH_FAILED state is allowed for retry.
 func (service *TicketService) RetryPublication(ctx context.Context, ticketNo string) (model.IAMTicket, error) {
+	ticketNo = normalizeTicketNo(ticketNo)
 	ticket, err := service.GetTicket(ctx, ticketNo)
 	if err != nil {
 		return model.IAMTicket{}, err
@@ -5856,6 +5875,7 @@ func (repository *SQLTicketRepository) SubmitDraft(
 	approvers []string,
 	validation TicketValidationSnapshot,
 ) (model.IAMTicket, error) {
+	ticketNo = normalizeTicketNo(ticketNo)
 	if len(validation.RequestSHA256) != sha256.Size || !json.Valid(validation.Checks) {
 		return model.IAMTicket{}, errors.New("ticket validation snapshot is incomplete")
 	}
@@ -5933,10 +5953,8 @@ const iamTicketColumns = `id, ticket_no, ticket_type, account_id, principal_name
 		git_merge_state, git_ci_state, git_apply_result`
 
 func (repository *SQLTicketRepository) Get(ctx context.Context, ticketNo string) (model.IAMTicket, error) {
-	// 纵深防御：服务层入口已用 normalizeTicketNo 收口，这里再归一化一次，
-	// 兜住直接调用仓储的路径（后台任务用库里的值，本来就是大写）。工单号
-	// 永远是 "IAM-" + 16 位大写 hex，ticket_no 按值精确匹配；2026-11-13 的
-	// apply-result 404 就是小写工单号查不到记录导致的。
+	// 仓储层兜底：服务层入口已归一化，但后台任务和未来的直连调用不该再
+	// 依赖调用方。细节见 normalizeTicketNo 的注释。
 	ticketNo = normalizeTicketNo(ticketNo)
 	ticket, err := scanIAMTicket(repository.db.QueryRowContext(ctx, `SELECT `+iamTicketColumns+`
 		FROM iam_ticket WHERE ticket_no = $1`, ticketNo))
@@ -6016,6 +6034,7 @@ func (repository *SQLTicketRepository) GetApprovalInfo(
 	ctx context.Context,
 	ticketNo string,
 ) (model.TicketApprovalInfo, error) {
+	ticketNo = normalizeTicketNo(ticketNo)
 	var info model.TicketApprovalInfo
 	err := repository.db.QueryRowContext(ctx, `SELECT ticket_no, approval_mode, COALESCE(status, '')
 		FROM iam_ticket WHERE ticket_no = $1`, ticketNo,
@@ -7005,6 +7024,7 @@ func (repository *SQLTicketRepository) RecordDecision(
 	ctx context.Context,
 	ticketNo, approver, result, comment string,
 ) (model.IAMTicket, error) {
+	ticketNo = normalizeTicketNo(ticketNo)
 	transaction, err := repository.db.BeginTx(ctx, nil)
 	if err != nil {
 		return model.IAMTicket{}, fmt.Errorf("begin approval transaction: %w", err)
@@ -7104,6 +7124,7 @@ func (repository *SQLTicketRepository) SavePublication(
 	ticketNo string,
 	publication TicketPublication,
 ) error {
+	ticketNo = normalizeTicketNo(ticketNo)
 	result, err := repository.db.ExecContext(ctx, `UPDATE iam_ticket
 		SET terraform_code = $1,
 			git_pr_url = $2,
@@ -7135,6 +7156,7 @@ func (repository *SQLTicketRepository) SavePublication(
 // ResetPollSchedule clears the consumed poll budget so the gitstatus
 // worker starts a fresh observation window for the ticket.
 func (repository *SQLTicketRepository) ResetPollSchedule(ctx context.Context, ticketNo string) error {
+	ticketNo = normalizeTicketNo(ticketNo)
 	result, err := repository.db.ExecContext(ctx, `UPDATE iam_ticket
 		SET poll_attempt_count = 0, updated_at = NOW()
 		WHERE ticket_no = $1`, ticketNo)
@@ -7155,6 +7177,7 @@ func (repository *SQLTicketRepository) CloseTicket(
 	ctx context.Context,
 	ticketNo, actorID, reason, comment string,
 ) (model.IAMTicket, error) {
+	ticketNo = normalizeTicketNo(ticketNo)
 	ticket, err := repository.Get(ctx, ticketNo)
 	if err != nil {
 		return model.IAMTicket{}, err
@@ -7221,6 +7244,7 @@ func (repository *SQLTicketRepository) ClaimPublication(
 	ticketNo string,
 	leaseDuration time.Duration,
 ) (bool, error) {
+	ticketNo = normalizeTicketNo(ticketNo)
 	if leaseDuration <= 0 {
 		return false, errors.New("publication lease duration must be positive")
 	}
@@ -7247,6 +7271,7 @@ func (repository *SQLTicketRepository) ClaimPublication(
 }
 
 func (repository *SQLTicketRepository) ReleasePublication(ctx context.Context, ticketNo string) error {
+	ticketNo = normalizeTicketNo(ticketNo)
 	if _, err := repository.db.ExecContext(ctx, `UPDATE iam_ticket
 		SET status = $1, updated_at = NOW()
 		WHERE ticket_no = $2 AND status = $3`,
@@ -7265,6 +7290,7 @@ func (repository *SQLTicketRepository) SaveRoleSnapshot(
 	ticketNo string,
 	snapshot json.RawMessage,
 ) error {
+	ticketNo = normalizeTicketNo(ticketNo)
 	_, err := repository.db.ExecContext(ctx, `
 		UPDATE iam_ticket SET role_snapshot = $2, updated_at = NOW()
 		WHERE ticket_no = $1`,
@@ -7280,6 +7306,7 @@ func (repository *SQLTicketRepository) SetStatus(
 	ctx context.Context,
 	ticketNo, expectedStatus, status string,
 ) error {
+	ticketNo = normalizeTicketNo(ticketNo)
 	// Validate state transition
 	if err := ValidateTransition(expectedStatus, status); err != nil {
 		return err
@@ -7307,6 +7334,7 @@ func (repository *SQLTicketRepository) MarkPublishFailed(
 	ctx context.Context,
 	ticketNo, expectedStatus, errorMessage string,
 ) error {
+	ticketNo = normalizeTicketNo(ticketNo)
 	// Validate state transition
 	if err := ValidateTransition(expectedStatus, TicketStatusPublishFailed); err != nil {
 		return err
@@ -7359,6 +7387,7 @@ func (repository *SQLTicketRepository) MarkCIApplyFailed(
 	ticketNo string,
 	failure CIApplyFailure,
 ) error {
+	ticketNo = normalizeTicketNo(ticketNo)
 	transaction, err := repository.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin CI apply failure transaction: %w", err)

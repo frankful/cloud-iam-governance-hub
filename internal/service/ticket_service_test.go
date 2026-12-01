@@ -941,6 +941,12 @@ func (repository *memoryTicketRepository) SetStatus(
 	if ticket.Status == nil || *ticket.Status != expectedStatus {
 		return ErrInvalidTicketState
 	}
+	// 和真实仓储保持一致：假仓储也要校验状态机。
+	// 否则测试会放行真实库必然拒绝的迁移（MarkMerged 的 APPROVED -> MERGED
+	// 就是这么被漏掉的）。相邻的 MarkPublishFailed 假实现本来就有这一步。
+	if err := ValidateTransition(expectedStatus, status); err != nil {
+		return err
+	}
 	ticket.Status = stringPointer(status)
 	repository.tickets[ticketNo] = ticket
 	return nil
@@ -5628,6 +5634,158 @@ func TestRecordCIApplyResultToleratesLowercaseTicketNo(t *testing.T) {
 	}
 	if ticket.TicketNo == nil || *ticket.TicketNo != ticketNo {
 		t.Fatalf("ticket no = %v, want %s", ticket.TicketNo, ticketNo)
+	}
+}
+
+// 小写工单号必须在所有对外入口可用。假仓储刻意保持大小写敏感（见
+// memoryTicketRepository.Get），所以这张表验证的是服务层归一化；仓储层的
+// 兜底见 normalizeTicketNo 的注释。新增入口时把用例加进来，别再靠"记得加一行"。
+func TestServiceEntryPointsAcceptLowercaseTicketNo(t *testing.T) {
+	const (
+		upper = "IAM-6BD65A379E75B2BB"
+		lower = "iam-6bd65a379e75b2bb"
+	)
+
+	// 造一张带 PR 的工单，status 由用例指定：GET/approval/decide/close/retry/
+	// rearm 需要的前置状态各不相同。
+	seeded := func(t *testing.T, status string) *memoryTicketRepository {
+		t.Helper()
+		repository := newMemoryTicketRepository()
+		prURL := "https://gitlab.example.com/team/iac/-/merge_requests/31"
+		project := "team/iac"
+		number := "31"
+		repository.tickets[upper] = model.IAMTicket{
+			TicketNo:            stringPointer(upper),
+			Status:              stringPointer(status),
+			GitPRURL:            &prURL,
+			GitRepository:       &project,
+			RemoteRequestNumber: &number,
+		}
+		return repository
+	}
+
+	cases := []struct {
+		name  string
+		setup func(t *testing.T) *TicketService
+		call  func(t *testing.T, service *TicketService) error
+	}{
+		{
+			name: "GetTicket",
+			setup: func(t *testing.T) *TicketService {
+				return newTestTicketService(t, seeded(t, TicketStatusApproved), &memoryTicketPublisher{})
+			},
+			call: func(t *testing.T, service *TicketService) error {
+				ticket, err := service.GetTicket(context.Background(), lower)
+				if err != nil {
+					return err
+				}
+				if ticket.TicketNo == nil || *ticket.TicketNo != upper {
+					t.Fatalf("ticket no = %v, want %s", ticket.TicketNo, upper)
+				}
+				return nil
+			},
+		},
+		{
+			name: "GetApprovalInfo",
+			setup: func(t *testing.T) *TicketService {
+				repository := seeded(t, TicketStatusApproving)
+				repository.approvers[upper] = map[string]*string{"alice": nil, "bob": nil}
+				return newTestTicketService(t, repository, &memoryTicketPublisher{})
+			},
+			call: func(t *testing.T, service *TicketService) error {
+				info, err := service.GetApprovalInfo(context.Background(), lower)
+				if err != nil {
+					return err
+				}
+				if info.TicketNo != upper || len(info.Approvals) != 2 {
+					t.Fatalf("approval info = %+v, want %s with 2 approvers", info, upper)
+				}
+				return nil
+			},
+		},
+		{
+			name: "Decide",
+			setup: func(t *testing.T) *TicketService {
+				repository := seeded(t, TicketStatusApproving)
+				repository.approvers[upper] = map[string]*string{"alice": nil, "bob": nil}
+				return newTestTicketService(t, repository, &memoryTicketPublisher{})
+			},
+			call: func(t *testing.T, service *TicketService) error {
+				_, err := service.Decide(context.Background(), lower, "alice",
+					TicketDecision{Result: "APPROVE", Comment: "ok"})
+				return err
+			},
+		},
+		{
+			name: "CloseTicket",
+			setup: func(t *testing.T) *TicketService {
+				return newTestTicketService(t, seeded(t, TicketStatusApproved), &memoryTicketPublisher{})
+			},
+			call: func(t *testing.T, service *TicketService) error {
+				_, err := service.CloseTicket(context.Background(), lower, "admin",
+					ClosureReasonApplied, "", false)
+				return err
+			},
+		},
+		{
+			// 假仓储的 SetStatus 现在也校验状态机（与真实仓储一致），所以这个
+			// 用例同时覆盖归一化和 APPROVED -> MERGED 这条迁移。
+			name: "MarkMerged",
+			setup: func(t *testing.T) *TicketService {
+				return newTestTicketService(t, seeded(t, TicketStatusApproved), &memoryTicketPublisher{})
+			},
+			call: func(t *testing.T, service *TicketService) error {
+				return service.MarkMerged(context.Background(), lower)
+			},
+		},
+		{
+			name: "SubmitTicket",
+			setup: func(t *testing.T) *TicketService {
+				return newTestTicketService(t, newMemoryTicketRepository(), &memoryTicketPublisher{})
+			},
+			call: func(t *testing.T, service *TicketService) error {
+				draft, err := service.CreateDraft(context.Background(), "requester", validTicketRequest())
+				if err != nil {
+					return err
+				}
+				_, err = service.SubmitTicket(context.Background(),
+					strings.ToLower(*draft.TicketNo), "requester", []string{"standard_user"})
+				return err
+			},
+		},
+		{
+			name: "RetryPublication",
+			setup: func(t *testing.T) *TicketService {
+				return newTestTicketService(t, seeded(t, TicketStatusPublishFailed), &memoryTicketPublisher{})
+			},
+			call: func(t *testing.T, service *TicketService) error {
+				_, err := service.RetryPublication(context.Background(), lower)
+				return err
+			},
+		},
+		{
+			name: "RearmPolling",
+			setup: func(t *testing.T) *TicketService {
+				service, err := NewTicketService(seeded(t, TicketStatusApproved),
+					&memoryTicketPublisher{}, slog.Default(),
+					WithGitStatusPollEnqueuer(&mockPollEnqueuer{}))
+				if err != nil {
+					t.Fatalf("NewTicketService() error = %v", err)
+				}
+				return service
+			},
+			call: func(t *testing.T, service *TicketService) error {
+				return service.RearmPolling(context.Background(), lower)
+			},
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if err := testCase.call(t, testCase.setup(t)); err != nil {
+				t.Fatalf("%s(lowercase) error = %v", testCase.name, err)
+			}
+		})
 	}
 }
 

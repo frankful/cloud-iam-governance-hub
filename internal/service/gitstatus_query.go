@@ -36,6 +36,7 @@ type TicketGitStatus struct {
 
 // GetTicketGitStatus retrieves the Git status of a ticket.
 func (s *GitStatusQueryService) GetTicketGitStatus(ctx context.Context, ticketNo string) (*TicketGitStatus, error) {
+	ticketNo = normalizeTicketNo(ticketNo)
 	var status TicketGitStatus
 	var nextPollAt, lastStatusPollAt sql.NullTime
 
@@ -86,6 +87,7 @@ type ExecutionRecord struct {
 
 // ListExecutionRecords retrieves execution records for a ticket.
 func (s *GitStatusQueryService) ListExecutionRecords(ctx context.Context, ticketNo string, limit int) ([]ExecutionRecord, error) {
+	ticketNo = normalizeTicketNo(ticketNo)
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
@@ -140,6 +142,7 @@ func (s *GitStatusQueryService) ListExecutionRecords(ctx context.Context, ticket
 
 // ListTicketExecutionRecords retrieves execution records for a ticket by ticket number.
 func (s *GitStatusQueryService) ListTicketExecutionRecords(ctx context.Context, ticketNo string) ([]model.IACExecutionRecord, error) {
+	ticketNo = normalizeTicketNo(ticketNo)
 	rows, err := s.db.QueryContext(ctx, `SELECT
 		record.id, ticket.ticket_no, record.provider, record.repository,
 		record.remote_request_number, record.remote_url, record.commit_sha,

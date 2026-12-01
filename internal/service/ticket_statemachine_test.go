@@ -22,6 +22,7 @@ func TestTicketStateMachine_CanTransition(t *testing.T) {
 		{TicketStatusApproving, TicketStatusClosed, true},
 		{TicketStatusApproved, TicketStatusPublishing, true},
 		{TicketStatusApproved, TicketStatusPublishFailed, true},
+		{TicketStatusApproved, TicketStatusMerged, true},
 		{TicketStatusApproved, TicketStatusClosed, true},
 		{TicketStatusPublishing, TicketStatusApproved, true},
 		{TicketStatusPublishing, TicketStatusPublishFailed, true},
@@ -74,6 +75,15 @@ func TestTicketStateMachine_ValidateTransition(t *testing.T) {
 	}
 }
 
+// MarkMerged 走 SetStatus(APPROVED -> MERGED)，而 SQLTicketRepository.SetStatus
+// 会调用 ValidateTransition。这条迁移一旦从状态机里消失，MarkMerged 在真实
+// 数据库上就会失败；假仓储不校验状态机，所以只有这个测试能拦住。
+func TestMarkMergedTransitionIsAllowed(t *testing.T) {
+	if err := ValidateTransition(TicketStatusApproved, TicketStatusMerged); err != nil {
+		t.Fatalf("APPROVED -> MERGED must stay allowed (TicketService.MarkMerged relies on it): %v", err)
+	}
+}
+
 func TestTicketStateMachine_GetValidTransitions(t *testing.T) {
 	sm := NewTicketStateMachine()
 
@@ -83,7 +93,7 @@ func TestTicketStateMachine_GetValidTransitions(t *testing.T) {
 	}{
 		{TicketStatusDraft, 2},
 		{TicketStatusApproving, 3},
-		{TicketStatusApproved, 3},
+		{TicketStatusApproved, 4},
 		{TicketStatusPublishing, 3},
 		{TicketStatusPublishFailed, 3},
 		{TicketStatusRejected, 1},

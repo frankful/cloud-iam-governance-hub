@@ -22,10 +22,14 @@ func NewTicketStateMachine() *TicketStateMachine {
 			TicketStatusRejected: true,
 			TicketStatusClosed:   true,
 		},
-		// APPROVED can transition to PUBLISHING (claim), PUBLISH_FAILED (publish error), or CLOSED
+		// APPROVED can transition to PUBLISHING (claim), PUBLISH_FAILED (publish
+		// error), MERGED (the MR was merged), or CLOSED. A successful publication
+		// releases the claim back to APPROVED, so MERGED is always entered from
+		// APPROVED — see TicketService.MarkMerged.
 		TicketStatusApproved: {
 			TicketStatusPublishing:    true,
 			TicketStatusPublishFailed: true,
+			TicketStatusMerged:        true,
 			TicketStatusClosed:        true,
 		},
 		// PUBLISHING can transition to APPROVED (release claim), PUBLISH_FAILED (error), or CLOSED

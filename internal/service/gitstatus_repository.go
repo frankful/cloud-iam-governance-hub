@@ -71,6 +71,7 @@ func (r *SQLGitStatusRepository) ListPollableTickets(ctx context.Context) ([]Pol
 
 // SaveExecutionRecord persists an IAC execution record.
 func (r *SQLGitStatusRepository) SaveExecutionRecord(ctx context.Context, ticketNo string, record model.IACExecutionRecord) error {
+	ticketNo = normalizeTicketNo(ticketNo)
 	// Resolve ticket ID from ticket number
 	var ticketID int64
 	err := r.db.QueryRowContext(ctx,
@@ -109,6 +110,7 @@ func (r *SQLGitStatusRepository) SaveExecutionRecord(ctx context.Context, ticket
 
 // UpdateTicketGitStatus updates the Git-related status fields of a ticket.
 func (r *SQLGitStatusRepository) UpdateTicketGitStatus(ctx context.Context, ticketNo string, status GitTicketStatus) error {
+	ticketNo = normalizeTicketNo(ticketNo)
 	result, err := r.db.ExecContext(ctx, `UPDATE iam_ticket
 		SET git_merge_state = $1,
 			git_ci_state = $2,
@@ -139,6 +141,7 @@ func (r *SQLGitStatusRepository) UpdateTicketGitStatus(ctx context.Context, tick
 
 // GetTicket retrieves a ticket by ticket number.
 func (r *SQLGitStatusRepository) GetTicket(ctx context.Context, ticketNo string) (model.IAMTicket, error) {
+	ticketNo = normalizeTicketNo(ticketNo)
 	var ticket model.IAMTicket
 	var requestPolicy []byte
 	var approverIDs []byte
@@ -180,6 +183,7 @@ func (r *SQLGitStatusRepository) GetTicketByNumber(ctx context.Context, ticketNo
 
 // MarkTicketPublishFailed marks a ticket as PUBLISH_FAILED with an error message.
 func (r *SQLGitStatusRepository) MarkTicketPublishFailed(ctx context.Context, ticketNo, errorMessage string) error {
+	ticketNo = normalizeTicketNo(ticketNo)
 	result, err := r.db.ExecContext(ctx, `UPDATE iam_ticket
 		SET status = $1, updated_at = NOW()
 		WHERE ticket_no = $2 AND status IN ($3, $4, $5)`,
@@ -204,6 +208,7 @@ func (r *SQLGitStatusRepository) MarkTicketPublishFailed(ctx context.Context, ti
 // poll proves the remote request exists. Tickets in any other state are left
 // untouched, so the call is safe to repeat on every successful poll.
 func (r *SQLGitStatusRepository) RestoreTicketStatus(ctx context.Context, ticketNo string) error {
+	ticketNo = normalizeTicketNo(ticketNo)
 	result, err := r.db.ExecContext(ctx, `UPDATE iam_ticket
 		SET status = $1, updated_at = NOW()
 		WHERE ticket_no = $2 AND status = $3`,
@@ -220,6 +225,7 @@ func (r *SQLGitStatusRepository) RestoreTicketStatus(ctx context.Context, ticket
 
 // CloseTicket closes a ticket with the specified reason.
 func (r *SQLGitStatusRepository) CloseTicket(ctx context.Context, ticketNo, actorID, reason string) (model.IAMTicket, error) {
+	ticketNo = normalizeTicketNo(ticketNo)
 	ticket, err := r.GetTicket(ctx, ticketNo)
 	if err != nil {
 		return model.IAMTicket{}, err
@@ -266,6 +272,7 @@ func (r *SQLGitStatusRepository) CloseTicket(ctx context.Context, ticketNo, acto
 
 // UpdateTicketPollStatus updates the poll status fields of a ticket.
 func (r *SQLGitStatusRepository) UpdateTicketPollStatus(ctx context.Context, ticketNo string, pollAttemptCount int, nextPollAt, lastStatusPollAt *time.Time) error {
+	ticketNo = normalizeTicketNo(ticketNo)
 	result, err := r.db.ExecContext(ctx, `UPDATE iam_ticket
 		SET poll_attempt_count = $1,
 			next_poll_at = $2,
