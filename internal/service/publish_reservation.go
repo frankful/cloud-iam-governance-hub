@@ -267,22 +267,11 @@ func (service *PublishReservationService) markMerged(ctx context.Context, channe
 	return nil
 }
 
-// ReleaseMergedForAccount 在账号同步成功后释放其全部 MERGED 预约：清单
-// 已确认反映合并后的状态，merge→apply 窗口关闭。
-func (service *PublishReservationService) ReleaseMergedForAccount(ctx context.Context, accountDBID int64) error {
-	result, err := service.db.ExecContext(ctx, `
-		UPDATE publish_reservation
-		SET status = 'RELEASED', released_at = NOW()
-		WHERE account_id = $1 AND status = 'MERGED'`, accountDBID)
-	if err != nil {
-		return fmt.Errorf("release merged reservations for account %d: %w", accountDBID, err)
-	}
-	if affected, err := result.RowsAffected(); err == nil && affected > 0 {
-		service.logger.Info("released merged publish reservations after sync",
-			"account_id", accountDBID, "count", affected)
-	}
-	return nil
-}
+// MERGED 态预约的释放不在本文件：账号同步成功后由
+// SQLAWSSyncRunRepository.Finish（aws_sync_run_service.go）内联释放——
+// 同步收尾在 repository 层完成，不依赖 service 实例。2026-12-02 曾在此
+// 放过一个等价的 ReleaseMergedForAccount 方法，因无人调用已删除；改释放
+// 语义时只改 Finish，别在这里再造第二份。
 
 // BaselineReservationTTL 是基线开放预约的回收时限（拍板：基线侧有 TTL，
 // 工单侧没有）。基线 PR 通常当天合并或关闭；72h 覆盖周末挂起的场景。

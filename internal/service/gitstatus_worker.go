@@ -566,7 +566,8 @@ func (p *GitStatusPoller) autoCloseTicket(ctx context.Context, ticketNo string) 
 
 	// 文件级预约转 MERGED 态（phase4 §4.2）：PR 已合并但 apply 可能尚未
 	// 确认，预约不立即释放——等该账号下一次成功同步确认清单已反映变更
-	// 后由 ReleaseMergedForAccount 释放。失败只记日志，不影响关单。
+	// 后释放（SQLAWSSyncRunRepository.Finish，aws_sync_run_service.go）。
+	// 失败只记日志，不影响关单。
 	if p.reservations != nil {
 		if err := p.reservations.MarkTicketMerged(ctx, ticketNo); err != nil {
 			p.logger.Warn("failed to mark publish reservations merged",
