@@ -748,7 +748,7 @@ if [ -n "$BASE" ]; then
 else
   PATHS=""
 fi
-echo "本次执行收敛的 account-*/ 路径：[$PATHS]（diff base=$BASE）"
+echo "Paths converged by this run (account-*): [$PATHS] (diff base=$BASE)"
 ```
 
 (Executed inside `$GITLAB_TERRAFORM_PATH`; if PATHS is empty and not DIFF_ALL, exit early,
@@ -795,9 +795,9 @@ The fixed script therefore adds four things: a unified `http_call` (prints statu
 (GitLab's "commit → MR" association API). `CI_JOB_TOKEN` cannot read it by default, so 404 is common;
 it only affects the best-effort path of "filling in the ticket number / baseline trailer from the MR title" — when the commit message
 contains the ticket number, closing is unaffected. Measured 2026-11-13: in the logs, `wget: server returned
-error: HTTP/1.1 404 Not Found` appearing before `工单: [IAM-...]`, followed by
-`✓ 工单 ... 回调成功`, is exactly this. The fixed version labels it as
-`↑ GitLab 侧拒绝（CI_JOB_TOKEN 读不到该 commit 的 MR），忽略，不影响回调`.
+error: HTTP/1.1 404 Not Found` appearing before `Ticket: [IAM-...]`, followed by
+`✓ Ticket ... callback succeeded`, is exactly this. The fixed version labels it as
+`↑ Rejected by GitLab (CI_JOB_TOKEN cannot read the MR for this commit), ignored; does not affect the callback`.
 
 **import sentinel (ledger 25 option 3, prevent address-drift double-writing state)**: the platform side has stripped adopted import blocks
 from declaration records (§25 option 1); the sentinel covers cases the generation side cannot judge, such as label rule changes — the plan shape of address drift is very characteristic: **the same plan shows both
@@ -808,11 +808,11 @@ Add a guard after plan and before apply:
 CODE=0
 terraform -chdir="$d" plan -input=false -out=tfplan -detailed-exitcode 2>&1 | tee "$CI_PROJECT_DIR/plan.out" || CODE=$?
 case "$CODE" in
-  0) ;; 2) ;; *) echo "✗ plan 失败"; exit 1 ;;
+  0) ;; 2) ;; *) echo "✗ plan failed"; exit 1 ;;
 esac
 if grep -q 'to import' "$CI_PROJECT_DIR/plan.out" && grep -qE '[1-9][0-9]* to destroy' "$CI_PROJECT_DIR/plan.out"; then
-  echo "✗ 同一 plan 同时出现 import 与 destroy：疑似地址漂移（label 变化导致旧地址 orphan + 同一对象被 import 到新地址）。"
-  echo "  中止 apply。先 terraform state list / state show 核对，再用 moved 块或手工收敛，不要让 apply 双写 state。"
+  echo "✗ Both import and destroy appear in the same plan: suspected address drift (a label change orphaned the old address, and the same object is being imported at the new address)."
+  echo "  Aborting apply. Verify with terraform state list / state show first, then fix with a moved block or manual convergence — do not let apply double-write state."
   exit 1
 fi
 ```
